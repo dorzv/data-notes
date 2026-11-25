@@ -1,0 +1,112 @@
+---
+title: "LoRA from Scratch"
+subtitle: "Understanding, Implementing, and Training Low-Rank Adaptation in Stable Diffusion"
+description-meta: "A comprehensive guide to understanding, implementing, and training Low-Rank Adaptation (LoRA) in Stable Diffusion"
+author: "Dor Zvulun"
+date: "2026-11-25"
+categories: [Deep Learning, Computer Vision, Stable Diffusion]
+# image: images/001.webp
+---
+
+## Introduction
+
+One of the most amazing things about the deep learning community is that it provides as access to many pre-trained models we can use and even adapt to our needs. There are various ways we can use a pre-trained model, many of which involve fine-tuning it to better suit our specific tasks or datasets, so  we don't have to train a model from scratch. For example, we can take a model like Stable Diffusion and fine-tune it to generate images of a particular character, learn a specific artistic style, or generate images of a new concept that wasn't sufficiently represented in its original training data.
+
+The straightforward approach would be to fine-tune the entire model. We take the pre-trained weights, continue training on our new dataset, and update the model parameters according to the new training objective. However, there is a problem with this approach. Modern diffusion models contain hundreds of millions or even billions of parameters. Updating all these parameters requires considerable GPU memory, computational resources, and training time. Furthermore, if we want to create several different versions of the same model, each fine-tuned for a different concept, we would have to store a complete copy of the model for every version.
+
+These limitations motivated researchers to find ways to avoid updating the pre-trained weights altogether, and instead train only a small number of additional parameters that can effectively adapt the model to new tasks or data. This idea is known as **Parameter-Efficient Fine-Tuning (PEFT)**.
+
+One such method is called **Low-Rank Adaptation (LoRA)**, which allows us to efficiently adapt large models with minimal computational resources. The main idea behind LoRA is surprisingly simple: instead of learning an entirely new weight matrix, we learn a small update to the original weight matrix using a low-rank representation. This significantly reduces the number of trainable parameters, making the adaptation process much more memory- and compute-efficient while still achieving strong performance on the new task.
+
+## Mathematical Foundations of LoRA
+### Matrix Rank and Low-Rank Matrices
+
+In linear algebra, the **rank** of a matrix is the dimension of the vector space spanned by its rows or columns. Intuitively, it represents the number of linearly independent rows or columns in the matrix, or, in other words, it measures how much independent information the matrix holds. A matrix with **full rank** has the maximum number of linearly independent rows or columns, while a **low-rank matrix** has much fewer linearly independent rows or columns than its dimensions would suggest.
+
+Low-rank matrices are important in many areas of machine learning because they allow us to approximate large matrices with smaller, more manageable representations, and so, capture the essential structure of high-dimensional data while reducing its complexity. 
+
+The important thing to take away is that a low-rank matrix contains redundancy: many of its rows or columns can be expressed as linear combinations of a smaller set of independent ones. Consequently, the matrix may look large, but its underlying information can be represented compactly.
+
+
+### Low-Rank Adaptation
+
+Before we introduce LoRA, let's start with a simple neural network layer. Consider a linear layer with an input vector ($x$) and a weight matrix ($W$). Its output is:
+
+$$
+y = Wx
+$$
+
+Suppose the input dimension is $d_{\text{in}}$ and the output dimension is $d_{\text{out}}$. The weight matrix therefore has dimensions:
+
+$$
+W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}
+$$
+
+When we fine-tune the model, we update this weight matrix. We can represent the new weights as the original weights plus some update:
+
+$$
+W' = W + \Delta W
+$$
+
+Here, $W$ represents the pre-trained weights, while $\Delta W$ represents the changes we learn during fine-tuning. 
+
+In conventional fine-tuning, we directly optimize all the elements of $\Delta W$. Therefore, the number of trainable parameters is:
+
+$$
+N_{\text{full}} = d_{\text{in}} \cdot d_{\text{out}}
+$$
+
+For large neural networks, this can be a considerable number of parameters.
+
+But here is the key observation behind LoRA: **we don't necessarily need a full-rank matrix to represent the weight update**. Instead of learning an arbitrary matrix $\Delta W$, we can approximate it using two smaller matrices:
+
+$$
+\boxed{\Delta W = BA}
+$$
+
+Here, $A \in \mathbb{R}^{r \times d_{\text{in}}}$ and $B \in \mathbb{R}^{d_{\text{out}} \times r}$, where $r$ (the rank) is much smaller than both $d_{\text{in}}$ and $d_{\text{out}}$. This factorization ensures that $\Delta W$ is a low-rank matrix with rank at most $r$. Notice that the resulting matrix still has the same dimensions as the original weight matrix:
+
+$$
+BA \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}
+$$
+
+However, instead of learning every element of the matrix $\Delta W$, we only need to learn the elements of $A$ and $B$. Therefore, the total number of trainable parameters is:
+
+$$
+N_{\text{LoRA}} = r \cdot d_{\text{in}} + r \cdot d_{\text{out}}
+$$
+
+Or, equivalently:
+
+$$
+\boxed{N_{\text{LoRA}} = r(d_{\text{in}}+d_{\text{out}})}
+$$
+
+Since $r$ is much smaller than both $d_{\text{in}}$ and $d_{\text{out}}$, this represents a significant reduction in the number of parameters compared to full fine-tuning.
+
+Let's see what this means with a concrete example. Suppose we have a linear layer with an input dimension of 4096 and an output dimension of 4096. The original weight matrix contains:
+
+$$
+4096 \times 4096 = 16,777,216
+$$
+
+parameters.
+
+Now suppose we use LoRA with rank $r=8$. Our two matrices contain:
+
+$$
+A: 8 \times 4096 = 32,768 \\
+B: 4096 \times 8 = 32,768
+$$
+
+Therefore, the total number of trainable parameters is:
+
+$$
+N_{\text{LoRA}} = 65,536
+$$
+
+This is only about 0.39% of the original number of parameters!
+
+The important thing is that we still obtain a weight update with exactly the same dimensions as the original matrix. The difference is that this update is constrained to have a rank no greater than 8 (which may limit its expressiveness compared to a full-rank update).
+
+### Why does a low-rank representation work?
