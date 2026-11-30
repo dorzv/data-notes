@@ -10,7 +10,7 @@ categories: [Deep Learning, Computer Vision, Stable Diffusion]
 
 ## Introduction
 
-One of the most amazing things about the deep learning community is that it provides as access to many pre-trained models we can use and even adapt to our needs. There are various ways we can use a pre-trained model, many of which involve fine-tuning it to better suit our specific tasks or datasets, so  we don't have to train a model from scratch. For example, we can take a model like Stable Diffusion and fine-tune it to generate images of a particular character, learn a specific artistic style, or generate images of a new concept that wasn't sufficiently represented in its original training data.
+One of the most amazing things about the deep learning community is that it provides us access to many pre-trained models we can use and even adapt to our needs. There are various ways we can use a pre-trained model, many of which involve fine-tuning it to better suit our specific tasks or datasets, so  we don't have to train a model from scratch. For example, we can take a model like Stable Diffusion and fine-tune it to generate images of a particular character, learn a specific artistic style, or generate images of a new concept that wasn't sufficiently represented in its original training data.
 
 The straightforward approach would be to fine-tune the entire model. We take the pre-trained weights, continue training on our new dataset, and update the model parameters according to the new training objective. However, there is a problem with this approach. Modern diffusion models contain hundreds of millions or even billions of parameters. Updating all these parameters requires considerable GPU memory, computational resources, and training time. Furthermore, if we want to create several different versions of the same model, each fine-tuned for a different concept, we would have to store a complete copy of the model for every version.
 
@@ -61,7 +61,7 @@ For large neural networks, this can be a considerable number of parameters.
 But here is the key observation behind LoRA: **we don't necessarily need a full-rank matrix to represent the weight update**. Instead of learning an arbitrary matrix $\Delta W$, we can approximate it using two smaller matrices:
 
 $$
-\boxed{\Delta W = BA}
+\bbox[12px,border:1px solid]{\Delta W = BA}
 $$
 
 Here, $A \in \mathbb{R}^{r \times d_{\text{in}}}$ and $B \in \mathbb{R}^{d_{\text{out}} \times r}$, where $r$ (the rank) is much smaller than both $d_{\text{in}}$ and $d_{\text{out}}$. This factorization ensures that $\Delta W$ is a low-rank matrix with rank at most $r$. Notice that the resulting matrix still has the same dimensions as the original weight matrix:
@@ -79,7 +79,7 @@ $$
 Or, equivalently:
 
 $$
-\boxed{N_{\text{LoRA}} = r(d_{\text{in}}+d_{\text{out}})}
+\bbox[12px,border:1px solid]{N_{\text{LoRA}} = r(d_{\text{in}}+d_{\text{out}})}
 $$
 
 Since $r$ is much smaller than both $d_{\text{in}}$ and $d_{\text{out}}$, this represents a significant reduction in the number of parameters compared to full fine-tuning.
@@ -109,4 +109,381 @@ This is only about 0.39% of the original number of parameters!
 
 The important thing is that we still obtain a weight update with exactly the same dimensions as the original matrix. The difference is that this update is constrained to have a rank no greater than 8 (which may limit its expressiveness compared to a full-rank update).
 
-### Why does a low-rank representation work?
+### Why Does Low-Rank Adaptation Work?
+
+We now know that LoRA can dramatically reduce the number of trainable parameters by constraining the weight update to be low-rank. But why should this restriction work? Why should a matrix with millions of elements be approximated using two much smaller matrices?
+
+The key intuition is that fine-tuning a pre-trained model is different from training a model from scratch. The pre-trained model already contains useful knowledge and learned representations. When adapting it to a new task, we don't necessarily need to change all of that knowledge. Instead, we often need to make targeted adjustments to the representations the model has already learned.
+
+This suggests that the weight updates required for a new task may have a simpler underlying structure than an arbitrary matrix. Although the update has millions of elements, its most important changes may be captured by a much smaller number of degrees of freedom.
+
+This is the central assumption behind LoRA: **a useful weight update can often be approximated by a low-rank matrix**. Rather than allowing every element of the weight matrix to change independently, LoRA restricts the update to a lower-dimensional space.
+
+To understand what this restriction means mathematically, recall that the rank of a matrix is the number of linearly independent rows or columns it contains. When we represent the weight update as the product of two matrices, its rank cannot exceed the rank of either matrix ([proof](https://www.statlect.com/matrix-algebra/matrix-product-and-rank)):
+
+$$
+\operatorname{rank}(BA)
+\leq
+\min(\operatorname{rank}(B),\operatorname{rank}(A))
+$$
+
+Since the intermediate dimension of both matrices is $r$, we have:
+
+$$
+\bbox[12px,border:1px solid]{\operatorname{rank}(\Delta W) \leq r}
+$$
+
+In other words, even though $\Delta W$ has the same dimensions as the original weight matrix, it is constrained to have rank no greater than $r$. This means that LoRA cannot represent every possible weight update, but it can represent updates that have a low-rank structure.
+
+The success of LoRA suggests that, for many fine-tuning tasks, this restriction is not as limiting as it might initially seem. A relatively small number of trainable parameters can be sufficient to make the adjustments needed to adapt a pre-trained model.
+
+### The Scaling Factor
+
+Previously, we showed how the weight update $\Delta W$ can be represented as the product of two low-rank matrices $A$ and $B$. 
+
+$$
+W' = W + BA
+$$
+
+In practice, LoRA also introduces a scaling factor $\frac{\alpha}{r}$ to control the magnitude of the weight update relative to the rank $r$ of the low-rank matrices.
+
+$$
+W' = W + \frac{\alpha}{r} BA
+$$
+
+Why do we divide by $r$? As we increase the rank, we introduce more components into the weight update, which can increase its overall magnitude. Dividing by $r$ helps compensate for this effect, making the update scale less dependent on the chosen rank.
+
+The scaling factor $\frac{\alpha}{r}$ therefore provides a simple way to control the magnitude of the update and helps maintain more consistent training behavior across different ranks.
+
+### Initialization
+
+There is one more important detail we need to consider before we can train our LoRA adapter: how should we initialize the matrices $A$ and $B$? Remember that our goal is to fine-tune an existing pre-trained model. Ideally, when we start training, the model should behave exactly as it did before we introduced LoRA. We can achieve this by initializing one of the matrices to zero. The original LoRA implementation initializes $A$ with random values and $B$ with zeros. Therefore:
+
+$$
+AB = 0
+$$
+
+And our initial weight matrix becomes:
+
+$$
+W' = W + \frac{\alpha}{r}AB = W
+$$
+
+This means that introducing LoRA does not change the original model's output at the beginning of training. It is a useful property because we can start fine-tuning from exactly the same function represented by the pre-trained model. We will see later that this initialization also has an interesting effect on the gradients of the two matrices.
+
+
+## LoRA Inside a Neural Network
+
+### The Forward Pass
+
+Now that we understand how LoRA represents a weight update, let's see how it changes the actual computation of a neural network. Consider a standard linear layer in a neural network:
+
+$$
+y = Wx
+$$
+
+In conventional fine-tuning, we optimize the weight matrix $W$ directly. With LoRA, the weight matrix $W$ is replaced by $W' = W + \frac{\alpha}{r}BA$, so the forward pass becomes:
+
+$$
+y = W'x = \left(W + \frac{\alpha}{r}BA\right)x = Wx + \frac{\alpha}{r}B(Ax)
+$$
+
+We can think of this as two parallel paths whose outputs are added together:
+
+1. The original path applies the pre-trained weight matrix $W$, which remains frozen during fine-tuning.
+2. The LoRA path learns an additional update to the output. It first projects the input into a lower-dimensional representation using $A$, and then projects it back to the original output dimension using $B$.
+
+This low-rank decomposition has an additional computational advantage. Instead of explicitly constructing the full update matrix $BA$ and applying it to the input, we can compute $Ax$ first and then multiply the result by $B$. When $r$ is much smaller than the dimensions of $W$, this significantly reduces the computation required by the LoRA path.
+
+Let's look at how we can implement this computation in PyTorch:
+
+```python
+import torch
+import torch.nn as nn
+
+
+class LoRALinear(nn.Module):
+    def __init__(self, base_layer, rank, alpha):
+        super().__init__()
+
+        # Keep the pre-trained linear layer
+        self.base_layer = base_layer
+
+        # Freeze pre-trained parameters
+        for param in self.base_layer.parameters():
+            param.requires_grad = False
+
+        in_features = base_layer.in_features
+        out_features = base_layer.out_features
+
+        self.scaling = alpha / rank
+
+        # Create trainable LoRA matrices
+        self.A = nn.Parameter(torch.empty(rank, in_features))
+        self.B = nn.Parameter(torch.zeros(out_features, rank))
+
+        # Initialize A using Kaiming uniform
+        nn.init.kaiming_uniform_(self.A, a=5**0.5)
+
+    def forward(self, x):
+        # Original pre-trained layer path
+        original_output = self.base_layer(x)
+
+        # Low-rank adaptation path
+        lora_output = (x @ self.A.T) @ self.B.T
+
+        return original_output + self.scaling * lora_output
+```
+
+Notice that, as explained earlier, we don't explicitly calculate the matrix multiplication $BA$, and that we also freeze the original linear layer, meaning that its parameters will not be updated during training.
+
+
+### Backpropagation and Gradient Flow
+
+In conventional fine-tuning, we calculate gradients for the original weight matrix $W$. With LoRA, we want to keep $W$ unchanged and optimize only $A$ and $B$. Let's derive the gradients to understand what is happening.
+
+For simplicity, let's define:
+
+$$
+s = \frac{\alpha}{r}
+$$
+
+and our forward pass is:
+
+$$
+y = Wx + sBAx
+$$
+
+Suppose we have a loss function:
+
+$$
+\mathcal{L} = \mathcal{L}(y)
+$$
+
+Using the chain rule, let's first calculate the gradient of the loss with respect to $B$.
+
+$$
+\frac{\partial \mathcal{L}}{\partial B} = \frac{\partial \mathcal{L}}{\partial y} \cdot \frac{\partial y}{\partial B} = \frac{\partial \mathcal{L}}{\partial y} \cdot s (Ax)^T
+$$
+
+To simplify the notation, let:
+
+$$
+g = \frac{\partial \mathcal{L}}{\partial y} \in \mathbb{R}^{d_{out} \times 1}
+$$
+
+Then the gradient with respect to $B$ can be written as:
+
+$$
+\bbox[12px,border:1px solid]{\frac{\partial \mathcal{L}}{\partial B} = sg(Ax)^T}
+$$
+
+Similarly, the gradient with respect to $A$ can be derived as:
+
+$$
+\begin{aligned}
+&\frac{\partial \mathcal{L}}{\partial {(Ax)}} = \left(\frac{\partial y}{\partial {(Ax)}}\right)^T \cdot \frac{\partial \mathcal{L}}{\partial y} = sB^T \frac{\partial \mathcal{L}}{\partial y} = sB^T g \\
+&\frac{\partial \mathcal{L}}{\partial A} = \frac{\partial \mathcal{L}}{\partial (Ax)} \cdot \frac{\partial (Ax)}{\partial A} = \frac{\partial \mathcal{L}}{\partial (Ax)} \cdot x^T \\
+\end{aligned}
+$$
+
+$$
+\bbox[12px,border:1px solid]{\frac{\partial \mathcal{L}}{\partial A} = s B^T g x^T}
+$$
+
+There is an interesting detail here regarding our initialization. Recall that we initialized (B=0). If we substitute this into the gradient of (A), we get:
+
+$$
+\frac{\partial \mathcal{L}}{\partial A} = s \underbrace{B^T}_{0} g x^T = 0
+$$
+
+This means that at the very beginning of training, the gradient of $A$ is zero, while $B$ can already receive a non-zero gradient. After the first optimizer update, $B$ will generally become non-zero, allowing gradients to flow into $A$ during subsequent training steps. This is not a problem. It is simply a consequence of the initialization strategy we chose.
+
+### Merging LoRA into the Original Weights
+
+There is another interesting property of LoRA that makes it particularly convenient to use. During training, we keep the original weights and the LoRA matrices separate. This allows us to train a small adapter without modifying the pre-trained model. But when we finish training, we can combine the two sets of weights into a single matrix:
+
+$$
+W' = W + \frac{\alpha}{r}BA
+$$
+
+This operation is called merging the LoRA weights. After merging, we can discard the separate LoRA matrices and use the updated weight matrix exactly as we would use any other pre-trained weight matrix. The important thing is that the merged and unmerged versions are mathematically equivalent, and it means that LoRA introduces no additional inference latency once its weights have been merged into the original model.
+
+
+## LoRA in Stable Diffusion
+In the previous sections, we explored the motivation behind LoRA, developed its mathematical foundations, and understood how low-rank updates can be incorporated into existing neural network layers. Now, let's see how these ideas apply to Stable Diffusion.
+
+Rather than revisiting the entire Stable Diffusion architecture, we'll focus on the components that are particularly relevant to LoRA: the UNet, its attention layers, and the linear projections within them. Understanding these components will help us identify where LoRA adapters are inserted and how they modify the model.
+
+For consistency, we'll use Stable Diffusion 1.5 as our reference architecture throughout this article. If you need a more detailed introduction to Stable Diffusion and its generation pipeline, I recommend reading my previous article, [Introduction to Stable Diffusion with Hugging Face](../introduction-to-stable-diffusion-with-hugging-face/index.qmd).
+
+### A Quick Architectural Overview
+
+Recall that Stable Diffusion is a latent diffusion model consisting of three main components: a Variational Autoencoder (VAE), a text encoder, and a UNet. Each component has a different responsibility:
+
+- **VAE**: Encodes images into a lower-dimensional latent representation and decodes generated latents back into images.
+- **Text Encoder**: Converts the input text prompt into contextual embeddings that represent its semantic information. In Stable Diffusion 1.5, this component is based on CLIP.
+- **UNet**: Performs the denoising process. Given a noisy latent representation, a timestep, and the text embeddings, it predicts the noise present in the latent.
+
+During generation, the text encoder processes the prompt, while the UNet repeatedly predicts noise at different timesteps. Once denoising is complete, the VAE decodes the resulting latent into an image.
+
+For our purposes, the most important component is the UNet, since this is where LoRA adapters are commonly applied.
+
+### Understanding the UNet
+
+The UNet architecture follows an encoder-decoder structure consisting of three main parts:
+
+- **Downsampling blocks**: Gradually reduce the spatial resolution of the latent feature maps while extracting increasingly abstract features.
+- **Middle block**: Processes the features at the lowest spatial resolution.
+- **Upsampling blocks**: Gradually restore the spatial resolution and reconstruct the feature representation.
+
+Skip connections transfer features from the downsampling path to corresponding stages in the upsampling path, helping preserve spatial information.
+
+Within these blocks, the UNet uses a combination of convolutional layers, residual blocks, and attention mechanisms. The convolutional and residual layers are responsible for much of the spatial feature processing. Attention layers, on the other hand, allow the network to model relationships between different spatial positions and incorporate information from the text prompt.
+
+This distinction is particularly important for LoRA. Although LoRA can be applied to different types of linear transformations, attention layers are among its most common targets in Stable Diffusion.
+
+Let's take a closer look at them.
+
+### Attention Layers Inside the UNet
+
+Attention mechanisms allow the UNet to incorporate information from different spatial locations and, importantly, from the text prompt. There are two types of attention mechanisms relevant to our discussion:
+
+#### Self-Attention
+In self-attention, the Query, Key, and Value representations are all derived from the same input feature representation. This allows each spatial position to attend to other positions in the feature map, capturing relationships between different regions of the image.
+
+#### Cross-Attention
+Cross-attention allows the UNet to incorporate information from the text prompt. Here, the Query representation comes from the UNet's feature maps, while the Key and Value representations come from the text embeddings produced by the text encoder. In other words, cross-attention provides a mechanism through which the text prompt can influence the image generation process.
+
+Let's examine how these attention mechanisms are implemented mathematically.
+
+#### Query, Key, and Value Projections
+
+Both self-attention and cross-attention rely on three linear transformations that project their input representations into Query, Key, and Value vectors.
+
+For simplicity, let's consider a single attention head and represent the input features as a matrix $X$, where each row corresponds to a feature vector at a particular spatial position.
+
+For self-attention, all three projections are computed from the same input:
+
+$$
+Q = XW_Q,\qquad K = XW_K,\qquad V = XW_V
+$$
+
+Here, $W_Q$, $W_K$, and $W_V$ are learned weight matrices.
+
+For cross-attention, we introduce another input, $C$, representing the text embeddings produced by the text encoder:
+
+$$
+Q = XW_Q
+$$
+
+$$
+K = CW_K,\qquad V = CW_V
+$$
+
+Notice the difference: Queries are derived from the UNet features, while Keys and Values are derived from the text embeddings.
+
+Once these representations are computed, the attention operation combines them to produce an output:
+
+$$
+\operatorname{softmax}
+\left(
+\frac{QK^T}{\sqrt{d_k}}
+\right)V
+$$
+
+The resulting representation is then passed through an additional output projection, typically denoted by $W_O$.
+
+In practice, Stable Diffusion uses multi-head attention, but the underlying linear projections follow the same principle. You can read more about attention mechanisms in my previous post: [Attention What is It and How It Works](../attention-what-is-it-and-how-it-works/index.qmd), and [From Attention to Self-Attention and Transformers: A Mathematical Introduction](../from-attention-to-self-attention-and-transformers-a-mathematical-introduction/index.qmd).
+
+
+### Where Does LoRA Fit in Stable Diffusion
+Now that we understand the structure of the UNet and its attention layers, we can identify where LoRA adapters are typically inserted. A common configuration applies LoRA to the linear projections inside the UNet's attention layers:
+
+- Query projection
+- Key projection
+- Value projection
+- Output projection
+
+Instead of modifying the original pre-trained weights, LoRA introduces trainable low-rank matrices alongside these projections. During training, the original weights remain frozen, and only the LoRA parameters are optimized.
+
+It is worth noting that LoRA is not restricted to the UNet. It can also be applied to the text encoder, allowing adaptation of the text representations themselves. Some training configurations adapt both components, while others focus exclusively on the UNet.
+
+For now, we'll focus on adapting the UNet's attention projections. This provides a useful starting point for understanding and implementing LoRA without introducing additional complexity from text encoder adaptation.
+
+The VAE, on the other hand, is generally left unchanged during conventional Stable Diffusion LoRA training.
+
+One final detail: although our discussion focuses on Stable Diffusion 1.5, the same general approach applies to other architectures, including SDXL. However, their architectures and target modules differ, which we will leave outside the scope of this article.
+
+
+## Understanding LoRA's Effect on Diffusion
+In the previous section, we saw how LoRA adapters can be integrated into the attention layers of Stable Diffusion's UNet. But what does this actually mean for image generation? How does modifying a few weight matrices influence the images produced by the model? To answer these questions, let's examine how LoRA affects the denoising process and how we can control its influence during generation.
+
+We can represent the noise prediction as:
+
+$$
+\hat{\epsilon}= \epsilon_\theta(z_t,t,c)
+$$
+
+where:
+- $z_t$ is the noisy latent at timestep $t$.
+- $c$ represents the text conditioning embeddings.
+- $\theta$ represents the pre-trained UNet parameters.
+
+During generation, the predicted noise is used by the scheduler to update the latent representation and gradually remove noise.
+
+When we introduce LoRA, we modify some of the UNet's weight matrices through learned low-rank updates. We can think of the adapted model as having parameters $\theta' = \theta + \Delta\theta$, where $\Delta\theta$ represents the LoRA updates to the selected weight matrices, while all other parameters remain unchanged. Although the overall denoising process remains unchanged, the UNet now produces different noise predictions. Since these predictions influence every subsequent denoising step, even relatively small changes to the network's weights can have a significant effect on the final generated image.
+
+### How Does LoRA Influence Image Generation?
+The effect of a LoRA depends on what it learned during training.
+
+Recall that Stable Diffusion uses cross-attention to incorporate information from the text prompt into the UNet. By adapting the attention projections, a LoRA can modify how the network processes and uses this conditioning information.
+
+For example, consider a LoRA trained to reproduce a particular artistic style. Its learned updates can influence how the UNet processes the prompt and generates visual features, encouraging the resulting images to reflect that style.
+
+Similarly, different LoRAs can learn different types of adaptations:
+- **Style LoRAs**: Encourage the model to generate images with a particular artistic style, visual appearance, or aesthetic.
+- **Character LoRAs**: Help the model reproduce a particular character's appearance across different prompts and scenes.
+- **Concept LoRAs**: Teach the model a new visual concept or subject that was not sufficiently represented in the original model.
+
+It is important to understand that a LoRA does not simply add an object or style to an image. Instead, it modifies the behavior of the underlying network, influencing how it interprets conditioning information and produces visual features during denoising. This also explains why a LoRA's effect depends on the input prompt: the learned updates interact with the pre-trained model and the conditioning information rather than operating independently of them.
+
+### LoRA Strength
+One of the useful properties of LoRA is that we can control how strongly its learned updates influence the original model. During inference, we can introduce a multiplier $\lambda$ to control the contribution of the LoRA:
+
+$$
+W' = W + \lambda\Delta W
+$$
+
+The multiplier $\lambda$ is commonly referred to as the LoRA weight or LoRA strength.
+
+- When $\lambda=0$, the LoRA has no effect, and we use the original pretrained weights.
+- When $\lambda=1$, we apply the full learned LoRA update.
+- When $0<\lambda<1$, we reduce the contribution of the learned update.
+- When $\lambda>1$, we amplify its contribution.
+
+Notice that a higher strength does not necessarily produce a better result. Excessive strength can lead to exaggerated features, reduced image quality, or less flexibility in following the prompt.
+
+In addition, it is important to distinguish between the scaling factor $\frac{\alpha}{r}$, which is part of the LoRA parameterization, and the inference-time multiplier $\lambda$. They serve different purposes: the former scales the learned update, while the latter allows us to control its contribution when generating images.
+
+### Combining Multiple LoRAs
+
+Another useful capability is the ability to use multiple LoRAs with the same base model.
+
+For example, we might want to combine:
+
+- A character LoRA to control the appearance of a subject.
+- A style LoRA to influence the artistic style.
+- A concept LoRA to introduce a particular visual concept.
+
+If we have $n$ LoRA adapters, each with its own learned update $\Delta W_i$ and strength $\lambda_i$, we can express their combined contribution to a particular weight matrix as:
+
+$$
+W' = W + \sum_{i=1}^n \lambda_i \Delta W_i
+$$
+
+This allows multiple adapters to contribute to the same underlying model.
+
+In practice, combining LoRAs requires some experimentation. Different adapters may influence overlapping aspects of image generation, and their effects are not necessarily independent. Increasing the strength of one adapter may interfere with the behavior learned by another.
+
+Nevertheless, this flexibility is one of the major advantages of LoRA: we can reuse a pretrained model and combine independently trained adaptations without having to fine-tune the entire model again.
