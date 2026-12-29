@@ -5,7 +5,7 @@ description-meta: "A comprehensive guide to understanding, implementing, and tra
 author: "Dor Zvulun"
 date: "2026-11-25"
 categories: [Deep Learning, Computer Vision, Stable Diffusion]
-# image: images/001.webp
+image: images/cover.webp
 ---
 
 ## Introduction
@@ -487,3 +487,884 @@ This allows multiple adapters to contribute to the same underlying model.
 In practice, combining LoRAs requires some experimentation. Different adapters may influence overlapping aspects of image generation, and their effects are not necessarily independent. Increasing the strength of one adapter may interfere with the behavior learned by another.
 
 Nevertheless, this flexibility is one of the major advantages of LoRA: we can reuse a pretrained model and combine independently trained adaptations without having to fine-tune the entire model again.
+
+## Let's Code It
+
+In the following sections, we will walk through how to implement and use LoRA in practice. We will cover three main components:
+
+1. The LoRA component which includes the LoRA layers implementation, injection into the base model, and saving and loading the trained adapters.
+2. The training loop to fine-tune the LoRA layers on a specific dataset, including the data preparation.
+3. The inference procedure to apply the trained LoRA layers with adjustable strength.
+
+### Implementing the LoRA Component
+
+We'll start by implementing the LoRA module for linear modules, as we covered in the theoretical section above. This will involve creating the low-rank decomposition of the weight updates and integrating it into the forward pass of the linear layer.
+
+```python
+
+import torch
+import torch.nn as nn
+
+
+class LoRALinear(nn.Module):
+    def __init__(
+        self,
+        base_layer: nn.Linear,
+        rank: int = 4,
+        alpha: float = 4.0,
+        scale: float = 1.0,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+
+        if rank <= 0:
+            raise ValueError("rank must be positive")
+
+        if not 0.0 <= dropout < 1.0:
+            raise ValueError("dropout must be in [0, 1)")
+
+        if not isinstance(base_layer, nn.Linear):
+            raise TypeError("base_layer must be an nn.Linear")
+
+        self.base_layer = base_layer
+        self.rank = rank
+        self.alpha = alpha
+        self.scaling = alpha / rank
+        self.scale = scale
+
+        # Freeze the pretrained parameters
+        self.base_layer.requires_grad_(False)
+
+        in_features = base_layer.in_features
+        out_features = base_layer.out_features
+
+        # LoRA trainable parameters
+        self.A = nn.Parameter(
+            torch.empty(
+                rank,
+                in_features,
+                device=base_layer.weight.device,
+                dtype=torch.float32,
+            )
+        )
+
+        self.B = nn.Parameter(
+            torch.zeros(
+                out_features,
+                rank,
+                device=base_layer.weight.device,
+                dtype=torch.float32,
+            )
+        )
+
+        # Initialize A using Kaiming initialization
+        nn.init.kaiming_uniform_(self.A, a=5**0.5)
+
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # Original pre-trained layer path
+        original_output = self.base_layer(x)
+
+        # Low-rank adaptation path
+        lora_input = self.dropout(x).to(self.A.dtype)
+        lora_output = (lora_input @ self.A.T) @ self.B.T
+
+        return original_output + self.scale * self.scaling * lora_output.to(original_output.dtype)
+```
+
+The `LoRALinear` class above gets a base linear layer from a pre-trained model, rank and alpha values for the low-rank adaptation, a scaling factor for the LoRA strength (which will usaully be 1 for training, but can be change for inference), and an optional dropout rate for regularization.
+
+We start by freezing the parameters of the pre-trained linear layer to ensure they are not updated during training. Then, we define the low-rank matrices `A` and `B` as trainable parameters. The matrix `A` is initialized using Kaiming uniform initialization, while `B` is initialized to zeros. During the forward pass, we compute the original output from the pre-trained layer and add the low-rank adaptation output, scaled appropriately.
+
+The next part will involve the injection of the `LoRALinear` module into an existing pre-trained model, replacing the original linear layers with their LoRA-augmented counterparts. For Stable Diffusion, we will target the linear layers within the attention in the UNet.
+
+```python
+import torch.nn as nn
+
+from .layers import LoRALinear
+
+DEFAULT_TARGET_MODULES = (
+    "to_q",
+    "to_k",
+    "to_v",
+    "to_out.0",
+)
+
+
+def is_target_module(
+    name: str,
+    module: nn.Module,
+    target_modules: tuple,
+) -> bool:
+    """Check whether a module is a target for LoRA injection."""
+
+    if not isinstance(module, nn.Linear):
+        return False
+
+    return any(
+        name == target or name.endswith("." + target) for target in target_modules
+    )
+
+
+def _inject_recursive(
+    parent: nn.Module,
+    prefix: str,
+    rank: int,
+    alpha: float,
+    dropout: float,
+    target_modules: tuple,
+) -> list[str]:
+    """Recursively traverse the model and inject LoRA adapters."""
+
+    injected_modules = []
+
+    for name, child in list(parent.named_children()):
+
+        full_name = f"{prefix}.{name}" if prefix else name
+
+        if is_target_module(full_name, child, target_modules):
+
+            setattr(
+                parent,
+                name,
+                LoRALinear(
+                    base_layer=child,
+                    rank=rank,
+                    alpha=alpha,
+                    dropout=dropout,
+                ),
+            )
+
+            injected_modules.append(full_name)
+
+        else:
+            injected_modules.extend(
+                _inject_recursive(
+                    parent=child,
+                    prefix=full_name,
+                    rank=rank,
+                    alpha=alpha,
+                    dropout=dropout,
+                    target_modules=target_modules,
+                )
+            )
+
+    return injected_modules
+
+
+def inject_lora(
+    model: nn.Module,
+    rank: int = 4,
+    alpha: float = 4.0,
+    dropout: float = 0.0,
+    target_modules: tuple = DEFAULT_TARGET_MODULES,
+) -> list[str]:
+    """
+    Inject LoRA adapters into selected nn.Linear modules.
+
+    The original model parameters are frozen, while the injected
+    LoRA parameters remain trainable.
+
+    Returns:
+        Names of the modules that received LoRA adapters.
+    """
+
+    # Freeze all original model parameters
+    model.requires_grad_(False)
+
+    injected_modules = _inject_recursive(
+        parent=model,
+        prefix="",
+        rank=rank,
+        alpha=alpha,
+        dropout=dropout,
+        target_modules=target_modules,
+    )
+
+    if not injected_modules:
+        raise ValueError(
+            "No matching nn.Linear modules found. "
+            "Check the target module names and model architecture."
+        )
+
+    return injected_modules
+```
+
+As you can see in the code, by default we target the linear layers associated with the attention mechanism, specifically the query (`to_q`), key (`to_k`), value (`to_v`), and output projection (`to_out.0`) layers.
+
+We use the `inject_lora` function to traverse the model recursively and replace the targeted linear layers with their LoRA-augmented counterparts.
+
+The orchestrator of this process is the `inject_lora` function, which ensures that all targeted linear layers are replaced with LoRA-augmented versions while keeping the original model parameters frozen, and returns the names of the modules that received LoRA adapters.
+
+The last part handles the checkpoint saving and loading, ensuring that the LoRA-augmented parameters are correctly preserved and can be restored for future training or inference sessions.
+
+```python
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+
+from .layers import LoRALinear
+from .injection import inject_lora, DEFAULT_TARGET_MODULES
+
+
+def _get_lora_layers(model: nn.Module) -> dict[str, LoRALinear]:
+    """Return all LoRA layers in the model, indexed by their module names."""
+
+    return {
+        name: module
+        for name, module in model.named_modules()
+        if isinstance(module, LoRALinear)
+    }
+
+
+def save_lora_checkpoint(
+    model: nn.Module,
+    path: str | Path,
+    metadata: dict | None = None,
+    target_modules: tuple = DEFAULT_TARGET_MODULES,
+) -> None:
+    """
+    Save LoRA adapters and their configuration.
+
+    The pretrained model weights are not saved.
+    """
+
+    lora_layers = _get_lora_layers(model)
+
+    if not lora_layers:
+        raise ValueError("No LoRA adapters found in the model.")
+
+    # For simplicity, we assume all LoRA adapters share the same configuration
+    # and use the first adapter to retrieve it.
+    first_layer = next(iter(lora_layers.values()))
+
+    config = {
+        "rank": first_layer.rank,
+        "alpha": first_layer.alpha,
+        "dropout": first_layer.dropout.p,
+        "target_modules": list(target_modules),
+    }
+
+    state_dict = {
+        name: {
+            "A": layer.A.detach().cpu().clone(),
+            "B": layer.B.detach().cpu().clone(),
+        }
+        for name, layer in lora_layers.items()
+    }
+
+    checkpoint = {
+        "config": config,
+        "state_dict": state_dict,
+        "metadata": metadata or {},
+    }
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    torch.save(checkpoint, path)
+
+
+def load_lora_checkpoint(
+    model: nn.Module,
+    path: str | Path,
+    lora_scale: float = 1.0,
+    map_location: str | torch.device = "cpu",
+) -> nn.Module:
+    """
+    Load LoRA adapters into an unmodified pretrained model.
+
+    The pretrained model weights must already be loaded.
+    """
+
+    path = Path(path)
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+
+    checkpoint = torch.load(
+        path,
+        map_location=map_location,
+        weights_only=True,
+    )
+
+    required_keys = {"config", "state_dict", "metadata"}
+
+    if not isinstance(checkpoint, dict) or not required_keys.issubset(checkpoint):
+        raise ValueError("Invalid LoRA checkpoint structure.")
+
+    config = checkpoint["config"]
+    required_config = {"rank", "alpha", "dropout", "target_modules"}
+
+    if not isinstance(config, dict) or not required_config.issubset(config):
+        raise ValueError("Checkpoint is missing required configuration.")
+
+    if _get_lora_layers(model):
+        raise ValueError(
+            "Model already contains LoRA adapters. "
+            "Load into an unmodified pretrained model."
+        )
+
+    inject_lora(
+        model=model,
+        rank=config["rank"],
+        alpha=config["alpha"],
+        dropout=config["dropout"],
+        target_modules=tuple(config["target_modules"]),
+    )
+
+    lora_layers = _get_lora_layers(model)
+
+    saved_state_dict = checkpoint["state_dict"]
+
+    expected_modules = set(saved_state_dict)
+    actual_modules = set(lora_layers)
+
+    if expected_modules != actual_modules:
+        raise ValueError(
+            "LoRA module mismatch.\n"
+            f"Missing: {expected_modules - actual_modules}\n"
+            f"Unexpected: {actual_modules - expected_modules}"
+        )
+
+    for name, layer in lora_layers.items():
+
+        saved_parameters = saved_state_dict[name]
+
+        if not isinstance(saved_parameters, dict) or not {"A", "B"}.issubset(
+            saved_parameters
+        ):
+            raise ValueError(f"Invalid parameter data in module: {name}")
+
+        if (
+            layer.A.shape != saved_parameters["A"].shape
+            or layer.B.shape != saved_parameters["B"].shape
+        ):
+            raise ValueError(f"Parameter shape mismatch in module: {name}")
+
+        with torch.no_grad():
+            layer.A.copy_(saved_parameters["A"])
+            layer.B.copy_(saved_parameters["B"])
+            layer.scale = lora_scale
+
+    return model
+```
+
+The `save_lora_checkpoint` function allows you to save the LoRA adapters weights and their parameters from a model into a checkpoint file. Pay attention that in our implementation, all the parameters are the same for each LoRA layer, and the checkpoint structure expects this format.
+
+The `load_lora_checkpoint` function takes a model and a checkpoint file, and injects the saved LoRA adapters into the model. It ensures that the model does not already contain LoRA layers, validates the checkpoint structure, and checks for consistency between the saved parameters and the model's LoRA layers.
+
+### Dataset and Training
+
+Before with training a model using LoRA, we need to prepare our dataset. For this tutorial, we'll LoRA to learn a new fictional character that we will call it `sksrobot`. We use `sksrobot` as a unique keyword for the tokenizer to recognize and associate with this character in the training data.
+
+<figure>
+  <img src="images/001.jpeg" alt="An example image of the fictional character `sksrobot`">
+  <figcaption>
+    An example image of the fictional character `sksrobot`
+  </figcaption>
+</figure>
+
+I created 40 images of `sksrobot` with various poses, camera angles, backgrounds, and lighting conditions to provide a diverse training dataset for the model. For each image, I also created a corresponding text prompt describing the scene and the character's appearance to guide the model during training. The data is then organized into folders corresponding to the images and their prompts, with the following structure:
+
+```text
+data/
+    sksrobot/
+        images/
+            001.jpeg
+            002.jpeg
+            ...
+        captions/
+            001.txt
+            002.txt
+            ...
+```
+
+The next step is to create a PyTorch dataset for preparing the images and captions for training the model. 
+
+```python
+from pathlib import Path
+
+import torch
+from torch.utils.data import Dataset
+from PIL import Image
+
+from torchvision.transforms import v2
+from torchvision.transforms import InterpolationMode
+
+
+class SksRobotDataset(Dataset):
+    """
+    Dataset for training a Stable Diffusion LoRA on the sksrobot concept.
+    """
+
+    IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+    def __init__(
+        self,
+        data_dir: str | Path,
+        tokenizer,
+        resolution: int = 512,
+    ):
+        self.data_dir = Path(data_dir)
+        self.image_dir = self.data_dir / "images"
+        self.caption_dir = self.data_dir / "captions"
+        self.tokenizer = tokenizer
+        self.resolution = resolution
+
+        # Validate directories
+        if not self.image_dir.is_dir():
+            raise FileNotFoundError(f"Image directory not found: {self.image_dir}")
+
+        if not self.caption_dir.is_dir():
+            raise FileNotFoundError(f"Caption directory not found: {self.caption_dir}")
+
+        # Collect image files
+        image_paths = sorted(
+            path
+            for path in self.image_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in self.IMAGE_EXTENSIONS
+        )
+
+        if not image_paths:
+            raise RuntimeError(f"No images found in {self.image_dir}")
+
+        # Match images with their corresponding captions
+        self.samples = []
+
+        for image_path in image_paths:
+            caption_path = self.caption_dir / f"{image_path.stem}.txt"
+
+            if not caption_path.is_file():
+                raise FileNotFoundError(
+                    f"Caption not found for image {image_path.name}: " f"{caption_path}"
+                )
+
+            self.samples.append((image_path, caption_path))
+
+        # Image preprocessing
+        transform_list = [
+            v2.ToImage(),
+            v2.Resize(
+                resolution,
+                interpolation=InterpolationMode.BICUBIC,
+            ),
+            v2.CenterCrop(resolution),
+            v2.ToDtype(torch.float32, scale=True),
+            v2.Normalize(
+                mean=[0.5, 0.5, 0.5],
+                std=[0.5, 0.5, 0.5],
+            ),
+        ]
+
+        self.image_transforms = v2.Compose(transform_list)
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, index):
+        image_path, caption_path = self.samples[index]
+
+        # Load image
+        image = Image.open(image_path).convert("RGB")
+
+        # Preprocess image
+        pixel_values = self.image_transforms(image)
+
+        # Load caption
+        with open(caption_path, "r", encoding="utf-8") as f:
+            caption = f.read().strip()
+
+        if not caption:
+            raise ValueError(f"Empty caption: {caption_path}")
+
+        # Tokenize caption
+        tokens = self.tokenizer(
+            caption,
+            padding="max_length",
+            max_length=self.tokenizer.model_max_length,
+            truncation=True,
+            return_tensors="pt",
+        )
+
+        input_ids = tokens.input_ids.squeeze(0)
+
+        return {
+            "pixel_values": pixel_values,
+            "input_ids": input_ids,
+        }
+
+```
+
+The `SksRobotDataset` gets the path to the `sksrobot` data directory, which should contain `images` and `captions` subdirectories, the tokenizer of the pre-trained model, and the desired image resolution. It holds the paired image and caption samples in a list, and also define the transformation pipeline for preprocessing the images, which includes resizing, center cropping, converting to float32, and normalizing the pixel values to be in the range [-1, 1].
+
+When asked for a specific index, the dataset loads the corresponding image and caption pair. It opens the image and applies the preprocessing transformations to obtain the pixel values. It then reads the caption from the text file, ensures it is not empty, and tokenizes it using the provided tokenizer. Finally, it returns a dictionary containing the preprocessed image (`pixel_values`) and the tokenized caption (`input_ids`).
+
+Now we are ready to train. For our training we are going to use Stable Diffusion 1.5 from Hugging Face: `stable-diffusion-v1-5/stable-diffusion-v1-5`. 
+
+We start by implementing a function to get the model and its components from Hugging Face.
+
+```python
+def load_models(model_id: str = MODEL_ID):
+    device = get_device()
+    dtype = get_weight_dtype(device)
+
+    tokenizer = CLIPTokenizer.from_pretrained(
+        model_id,
+        subfolder="tokenizer",
+    )
+
+    text_encoder = CLIPTextModel.from_pretrained(
+        model_id,
+        subfolder="text_encoder",
+        torch_dtype=dtype,
+    )
+
+    vae = AutoencoderKL.from_pretrained(
+        model_id,
+        subfolder="vae",
+        torch_dtype=dtype,
+    )
+
+    unet = UNet2DConditionModel.from_pretrained(
+        model_id,
+        subfolder="unet",
+        torch_dtype=dtype,
+    )
+
+    noise_scheduler = DDPMScheduler.from_pretrained(
+        model_id,
+        subfolder="scheduler",
+    )
+
+    text_encoder.to(device)
+    vae.to(device)
+    unet.to(device)
+
+    return TrainingComponents(
+        tokenizer=tokenizer,
+        text_encoder=text_encoder,
+        vae=vae,
+        unet=unet,
+        noise_scheduler=noise_scheduler,
+        device=device,
+        dtype=dtype,
+    )
+```
+
+This function retrieves the tokenizer, text encoder, VAE, UNet, and noise scheduler, and moves the models to the appropriate device with the correct data type. It then returns a `TrainingComponents` object (which is a Data Transfer Object (DTO), implemented using dataclass) containing all these components, ready for training.
+
+Next, we need to prepare the UNet, and inject the LoRA layers into it. 
+
+```python
+def prepare_unet(
+    components: TrainingComponents,
+    rank: int = 32,
+    alpha: float = 32.0,
+    dropout: float = 0.0,
+) -> list[str]:
+
+    components.vae.requires_grad_(False)
+    components.text_encoder.requires_grad_(False)
+
+    components.vae.eval()
+    components.text_encoder.eval()
+
+    injected_modules = inject_lora(
+        model=components.unet,
+        rank=rank,
+        alpha=alpha,
+        dropout=dropout,
+    )
+
+    components.unet.train()
+
+    trainable_parameters = [
+        parameter
+        for parameter in components.unet.parameters()
+        if parameter.requires_grad
+    ]
+
+    if not trainable_parameters:
+        raise RuntimeError("No trainable LoRA parameters found.")
+
+    trainable_count = sum(p.numel() for p in trainable_parameters)
+    total_count = sum(p.numel() for p in components.unet.parameters())
+
+    print(f"Injected LoRA into {len(injected_modules)} modules.")
+    print(f"Trainable parameters: {trainable_count:,}")
+    print(f"Total UNet parameters: {total_count:,}")
+    print(f"Trainable percentage: {100 * trainable_count / total_count:.4f}%")
+
+    return injected_modules
+```
+
+This function starts by freezing the VAE and text encoder, and setting them to evaluation mode. It then injects the LoRA layers into the UNet, sets the UNet to training mode, and calculates the number of trainable parameters. Finally, it prints out information about the injected modules and trainable parameters, the total number of UNet parameters, the percentage of trainable parameters, and returns the list of injected modules.
+
+The next step is to prepare the dataset and dataloader.
+
+```python
+def prepare_dataloader(
+    components: TrainingComponents,
+    data_dir: str = "data/sksrobot",
+    batch_size: int = 1,
+    num_workers: int = 2,
+) -> DataLoader:
+
+    dataset = SksRobotDataset(
+        data_dir=data_dir,
+        tokenizer=components.tokenizer,
+        resolution=512,
+    )
+
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=components.device.type == "cuda",
+    )
+```
+
+and the training step:
+
+```python
+def train_step(
+    batch: dict[str, torch.Tensor],
+    components: TrainingComponents,
+    optimizer: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler | None = None,
+) -> torch.Tensor:
+
+    device = components.device
+
+    pixel_values = batch["pixel_values"].to(
+        device=device,
+        dtype=components.dtype,
+    )
+    input_ids = batch["input_ids"].to(device)
+
+    with torch.no_grad():
+        # Encode images into latent space
+        latents = components.vae.encode(pixel_values).latent_dist.sample()
+        latents = latents * components.vae.config.scaling_factor
+
+        # Encode text captions
+        encoder_hidden_states = components.text_encoder(input_ids)[0]
+
+    # Sample noise and diffusion timesteps
+    noise = torch.randn_like(latents)
+
+    timesteps = torch.randint(
+        0,
+        components.noise_scheduler.config.num_train_timesteps,
+        (latents.shape[0],),
+        device=device,
+    ).long()
+
+    # Add noise to the latents
+    noisy_latents = components.noise_scheduler.add_noise(
+        latents,
+        noise,
+        timesteps,
+    )
+
+    # Predict the training target
+    noise_pred = components.unet(
+        noisy_latents,
+        timesteps,
+        encoder_hidden_states=encoder_hidden_states,
+    ).sample
+
+    prediction_type = components.noise_scheduler.config.prediction_type
+
+    if prediction_type == "epsilon":
+        target = noise
+    elif prediction_type == "v_prediction":
+        target = components.noise_scheduler.get_velocity(
+            latents,
+            noise,
+            timesteps,
+        )
+    elif prediction_type == "sample":
+        target = latents
+    else:
+        raise ValueError(f"Unsupported prediction type: {prediction_type}")
+
+    loss = F.mse_loss(noise_pred.float(), target.float())
+
+    optimizer.zero_grad(set_to_none=True)
+
+    if scaler is not None and scaler.is_enabled():
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        loss.backward()
+        optimizer.step()
+
+    return loss.detach()
+```
+
+This function a classical training step for a diffusion model. It takes a batch of images and text, encodes them into latent space and hidden states, adds noise to the latents, predicts the noise using the UNet model, computes the loss, and performs an optimization step. You can read more about the process and components in a previous posts like [Introduction to Stable Diffusion with Hugging Face](../introduction-to-stable-diffusion-with-hugging-face/index.qmd) and [Intro to Diffusion Model](../intro-to-diffusion-model-part-1/index.qmd).
+
+Finally, we should also preparet the optimizer with the parameters of the injected LoRA layers, rather than the entire model. This ensures that during training, only the intended parameters are updated, keeping the rest of the model untouched.
+
+```python
+def prepare_optimizer(
+    components: TrainingComponents,
+    learning_rate: float = 1e-4,
+) -> torch.optim.Optimizer:
+
+    trainable_parameters = [
+        parameter
+        for parameter in components.unet.parameters()
+        if parameter.requires_grad
+    ]
+
+    return torch.optim.AdamW(
+        trainable_parameters,
+        lr=learning_rate,
+    )
+```
+
+These are all the components we need for the training itself, which basically involve a loop that call to the training step function for each batch of data for multiple epochs, and saving the model checkpoints periodically.
+
+### Inference and Generation
+The last component is the inference and generation process, where we use the trained model to generate new images based on text prompts. 
+
+```python
+import torch
+from diffusers import DPMSolverMultistepScheduler
+from tqdm import tqdm
+
+from training.train import load_models, MODEL_ID
+from lora.checkpoint import load_lora_checkpoint
+
+
+@torch.no_grad()
+def generate(
+    prompt: str,
+    checkpoint_path: str,
+    negative_prompt: str = "",
+    num_inference_steps: int = 30,
+    guidance_scale: float = 7.5,
+    lora_scale: float = 1.0,
+    seed: int = None,
+):
+    # Load pretrained components
+    components = load_models()
+
+    tokenizer = components.tokenizer
+    text_encoder = components.text_encoder
+    vae = components.vae
+    unet = components.unet
+    device = components.device
+    dtype = components.dtype
+
+    # Load trained LoRA into the UNet
+    load_lora_checkpoint(unet, checkpoint_path, lora_scale=lora_scale)
+
+    # Set evaluation mode
+    text_encoder.eval()
+    vae.eval()
+    unet.eval()
+
+    # Encode prompts
+    prompts = [negative_prompt, prompt]
+
+    text_inputs = tokenizer(
+        prompts,
+        padding="max_length",
+        max_length=tokenizer.model_max_length,
+        truncation=True,
+        return_tensors="pt",
+    )
+
+    text_embeddings = text_encoder(text_inputs.input_ids.to(device))[0]
+
+    # Initialize scheduler
+    scheduler = DPMSolverMultistepScheduler.from_pretrained(
+        MODEL_ID,
+        subfolder="scheduler",
+    )
+    scheduler.set_timesteps(num_inference_steps, device=device)
+
+    # Initialize latent noise
+    generator = None
+    if seed is not None:
+        generator = torch.Generator(device=device).manual_seed(seed)
+
+    latent_channels = unet.config.in_channels
+    height = 512
+    width = 512
+
+    latents = torch.randn(
+        (1, latent_channels, height // 8, width // 8),
+        generator=generator,
+        device=device,
+        dtype=dtype,
+    )
+
+    latents = latents * scheduler.init_noise_sigma
+
+    # Denoising loop
+    for timestep in tqdm(scheduler.timesteps, unit="steps"):
+
+        latent_model_input = torch.cat([latents] * 2)
+
+        latent_model_input = scheduler.scale_model_input(latent_model_input, timestep)
+
+        # Predict noise
+        noise_pred = unet(
+            latent_model_input,
+            timestep,
+            encoder_hidden_states=text_embeddings,
+        ).sample
+
+        # Classifier-free guidance
+        noise_uncond, noise_text = noise_pred.chunk(2)
+
+        noise_pred = noise_uncond + guidance_scale * (noise_text - noise_uncond)
+
+        # Scheduler update
+        latents = scheduler.step(noise_pred, timestep, latents).prev_sample
+
+    # Decode latent into image
+    latents = latents / vae.config.scaling_factor
+
+    image = vae.decode(latents).sample
+
+    image = (image / 2 + 0.5).clamp(0, 1)
+
+    image = image.cpu().permute(0, 2, 3, 1).numpy()[0]
+
+    return image
+```
+
+The function starts by loading the components of the pretrained model, including the tokenizer, text encoder, VAE, and UNet. It then loads the trained LoRA checkpoint into the UNet and sets all components to evaluation mode. Next, it encodes the text prompts into embeddings and initializes the scheduler and latent noise. The denoising loop iteratively updates the latent representation using the UNet and the scheduler, applying classifier-free guidance. Finally, the latent is decoded into an image using the VAE, and the resulting image is returned as a NumPy array after post-processing. Again, you can refer to my previous posts for more detials about the steps and the components.
+
+And that's it! We have everything we need to generate images using a pretrained model with LoRA fine-tuning.
+
+```python
+scale = 1
+seed = None
+
+image = generate(
+    prompt="sksrobot takes a walk in the park, sunny day",
+    checkpoint_path="../checkpoints/lora_epoch_100.pt",
+    lora_scale=scale,
+    seed=seed,
+)
+
+Image.fromarray((image * 255).astype(np.uint8)).save("output.png")
+```
+
+<figure>
+  <img src="images/002.png" alt="sksrobot takes a walk in the park, sunny day">
+  <figcaption>
+    sksrobot takes a walk in the park, sunny day
+  </figcaption>
+</figure>
