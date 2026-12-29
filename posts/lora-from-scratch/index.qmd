@@ -10,7 +10,7 @@ image: images/cover.webp
 
 ## Introduction
 
-One of the most amazing things about the deep learning community is that it provides us access to many pre-trained models we can use and even adapt to our needs. There are various ways we can use a pre-trained model, many of which involve fine-tuning it to better suit our specific tasks or datasets, so  we don't have to train a model from scratch. For example, we can take a model like Stable Diffusion and fine-tune it to generate images of a particular character, learn a specific artistic style, or generate images of a new concept that wasn't sufficiently represented in its original training data.
+One of the most amazing things about the deep learning community is that it provides us access to many pre-trained models we can use and even adapt to our needs. There are various ways we can use a pre-trained model, many of which involve fine-tuning it to better suit our specific tasks or datasets, so we don't have to train a model from scratch. For example, we can take a model like Stable Diffusion and fine-tune it to generate images of a particular character, learn a specific artistic style, or generate images of a new concept that wasn't sufficiently represented in its original training data.
 
 The straightforward approach would be to fine-tune the entire model. We take the pre-trained weights, continue training on our new dataset, and update the model parameters according to the new training objective. However, there is a problem with this approach. Modern diffusion models contain hundreds of millions or even billions of parameters. Updating all these parameters requires considerable GPU memory, computational resources, and training time. Furthermore, if we want to create several different versions of the same model, each fine-tuned for a different concept, we would have to store a complete copy of the model for every version.
 
@@ -19,14 +19,14 @@ These limitations motivated researchers to find ways to avoid updating the pre-t
 One such method is called **Low-Rank Adaptation (LoRA)**, which allows us to efficiently adapt large models with minimal computational resources. The main idea behind LoRA is surprisingly simple: instead of learning an entirely new weight matrix, we learn a small update to the original weight matrix using a low-rank representation. This significantly reduces the number of trainable parameters, making the adaptation process much more memory- and compute-efficient while still achieving strong performance on the new task.
 
 ## Mathematical Foundations of LoRA
+
 ### Matrix Rank and Low-Rank Matrices
 
 In linear algebra, the **rank** of a matrix is the dimension of the vector space spanned by its rows or columns. Intuitively, it represents the number of linearly independent rows or columns in the matrix, or, in other words, it measures how much independent information the matrix holds. A matrix with **full rank** has the maximum number of linearly independent rows or columns, while a **low-rank matrix** has much fewer linearly independent rows or columns than its dimensions would suggest.
 
-Low-rank matrices are important in many areas of machine learning because they allow us to approximate large matrices with smaller, more manageable representations, and so, capture the essential structure of high-dimensional data while reducing its complexity. 
+Low-rank matrices are important in many areas of machine learning because they allow us to approximate large matrices with smaller, more manageable representations, and so, capture the essential structure of high-dimensional data while reducing its complexity.
 
 The important thing to take away is that a low-rank matrix contains redundancy: many of its rows or columns can be expressed as linear combinations of a smaller set of independent ones. Consequently, the matrix may look large, but its underlying information can be represented compactly.
-
 
 ### Low-Rank Adaptation
 
@@ -48,7 +48,7 @@ $$
 W' = W + \Delta W
 $$
 
-Here, $W$ represents the pre-trained weights, while $\Delta W$ represents the changes we learn during fine-tuning. 
+Here, $W$ represents the pre-trained weights, while $\Delta W$ represents the changes we learn during fine-tuning.
 
 In conventional fine-tuning, we directly optimize all the elements of $\Delta W$. Therefore, the number of trainable parameters is:
 
@@ -139,7 +139,7 @@ The success of LoRA suggests that, for many fine-tuning tasks, this restriction 
 
 ### The Scaling Factor
 
-Previously, we showed how the weight update $\Delta W$ can be represented as the product of two low-rank matrices $A$ and $B$. 
+Previously, we showed how the weight update $\Delta W$ can be represented as the product of two low-rank matrices $A$ and $B$.
 
 $$
 W' = W + BA
@@ -160,17 +160,16 @@ The scaling factor $\frac{\alpha}{r}$ therefore provides a simple way to control
 There is one more important detail we need to consider before we can train our LoRA adapter: how should we initialize the matrices $A$ and $B$? Remember that our goal is to fine-tune an existing pre-trained model. Ideally, when we start training, the model should behave exactly as it did before we introduced LoRA. We can achieve this by initializing one of the matrices to zero. The original LoRA implementation initializes $A$ with random values and $B$ with zeros. Therefore:
 
 $$
-AB = 0
+BA = 0
 $$
 
 And our initial weight matrix becomes:
 
 $$
-W' = W + \frac{\alpha}{r}AB = W
+W' = W + \frac{\alpha}{r}BA = W
 $$
 
 This means that introducing LoRA does not change the original model's output at the beginning of training. It is a useful property because we can start fine-tuning from exactly the same function represented by the pre-trained model. We will see later that this initialization also has an interesting effect on the gradients of the two matrices.
-
 
 ## LoRA Inside a Neural Network
 
@@ -237,7 +236,6 @@ class LoRALinear(nn.Module):
 
 Notice that, as explained earlier, we don't explicitly calculate the matrix multiplication $BA$, and that we also freeze the original linear layer, meaning that its parameters will not be updated during training.
 
-
 ### Backpropagation and Gradient Flow
 
 In conventional fine-tuning, we calculate gradients for the original weight matrix $W$. With LoRA, we want to keep $W$ unchanged and optimize only $A$ and $B$. Let's derive the gradients to understand what is happening.
@@ -269,7 +267,7 @@ $$
 To simplify the notation, let:
 
 $$
-g = \frac{\partial \mathcal{L}}{\partial y} \in \mathbb{R}^{d_{out} \times 1}
+g = \frac{\partial \mathcal{L}}{\partial y} \in \mathbb{R}^{d_{\text{out}} \times 1}
 $$
 
 Then the gradient with respect to $B$ can be written as:
@@ -291,7 +289,7 @@ $$
 \bbox[12px,border:1px solid]{\frac{\partial \mathcal{L}}{\partial A} = s B^T g x^T}
 $$
 
-There is an interesting detail here regarding our initialization. Recall that we initialized (B=0). If we substitute this into the gradient of (A), we get:
+There is an interesting detail here regarding our initialization. Recall that we initialized $B = 0$. If we substitute this into the gradient of $A$, we get:
 
 $$
 \frac{\partial \mathcal{L}}{\partial A} = s \underbrace{B^T}_{0} g x^T = 0
@@ -309,8 +307,8 @@ $$
 
 This operation is called merging the LoRA weights. After merging, we can discard the separate LoRA matrices and use the updated weight matrix exactly as we would use any other pre-trained weight matrix. The important thing is that the merged and unmerged versions are mathematically equivalent, and it means that LoRA introduces no additional inference latency once its weights have been merged into the original model.
 
-
 ## LoRA in Stable Diffusion
+
 In the previous sections, we explored the motivation behind LoRA, developed its mathematical foundations, and understood how low-rank updates can be incorporated into existing neural network layers. Now, let's see how these ideas apply to Stable Diffusion.
 
 Rather than revisiting the entire Stable Diffusion architecture, we'll focus on the components that are particularly relevant to LoRA: the UNet, its attention layers, and the linear projections within them. Understanding these components will help us identify where LoRA adapters are inserted and how they modify the model.
@@ -321,9 +319,9 @@ For consistency, we'll use Stable Diffusion 1.5 as our reference architecture th
 
 Recall that Stable Diffusion is a latent diffusion model consisting of three main components: a Variational Autoencoder (VAE), a text encoder, and a UNet. Each component has a different responsibility:
 
-- **VAE**: Encodes images into a lower-dimensional latent representation and decodes generated latents back into images.
-- **Text Encoder**: Converts the input text prompt into contextual embeddings that represent its semantic information. In Stable Diffusion 1.5, this component is based on CLIP.
-- **UNet**: Performs the denoising process. Given a noisy latent representation, a timestep, and the text embeddings, it predicts the noise present in the latent.
+* **VAE**: Encodes images into a lower-dimensional latent representation and decodes generated latents back into images.
+* **Text Encoder**: Converts the input text prompt into contextual embeddings that represent its semantic information. In Stable Diffusion 1.5, this component is based on CLIP.
+* **UNet**: Performs the denoising process. Given a noisy latent representation, a timestep, and the text embeddings, it predicts the noise present in the latent.
 
 During generation, the text encoder processes the prompt, while the UNet repeatedly predicts noise at different timesteps. Once denoising is complete, the VAE decodes the resulting latent into an image.
 
@@ -333,9 +331,9 @@ For our purposes, the most important component is the UNet, since this is where 
 
 The UNet architecture follows an encoder-decoder structure consisting of three main parts:
 
-- **Downsampling blocks**: Gradually reduce the spatial resolution of the latent feature maps while extracting increasingly abstract features.
-- **Middle block**: Processes the features at the lowest spatial resolution.
-- **Upsampling blocks**: Gradually restore the spatial resolution and reconstruct the feature representation.
+* **Downsampling blocks**: Gradually reduce the spatial resolution of the latent feature maps while extracting increasingly abstract features.
+* **Middle block**: Processes the features at the lowest spatial resolution.
+* **Upsampling blocks**: Gradually restore the spatial resolution and reconstruct the feature representation.
 
 Skip connections transfer features from the downsampling path to corresponding stages in the upsampling path, helping preserve spatial information.
 
@@ -350,9 +348,11 @@ Let's take a closer look at them.
 Attention mechanisms allow the UNet to incorporate information from different spatial locations and, importantly, from the text prompt. There are two types of attention mechanisms relevant to our discussion:
 
 #### Self-Attention
+
 In self-attention, the Query, Key, and Value representations are all derived from the same input feature representation. This allows each spatial position to attend to other positions in the feature map, capturing relationships between different regions of the image.
 
 #### Cross-Attention
+
 Cross-attention allows the UNet to incorporate information from the text prompt. Here, the Query representation comes from the UNet's feature maps, while the Key and Value representations come from the text embeddings produced by the text encoder. In other words, cross-attention provides a mechanism through which the text prompt can influence the image generation process.
 
 Let's examine how these attention mechanisms are implemented mathematically.
@@ -396,14 +396,14 @@ The resulting representation is then passed through an additional output project
 
 In practice, Stable Diffusion uses multi-head attention, but the underlying linear projections follow the same principle. You can read more about attention mechanisms in my previous post: [Attention What is It and How It Works](../attention-what-is-it-and-how-it-works/index.qmd), and [From Attention to Self-Attention and Transformers: A Mathematical Introduction](../from-attention-to-self-attention-and-transformers-a-mathematical-introduction/index.qmd).
 
-
 ### Where Does LoRA Fit in Stable Diffusion
+
 Now that we understand the structure of the UNet and its attention layers, we can identify where LoRA adapters are typically inserted. A common configuration applies LoRA to the linear projections inside the UNet's attention layers:
 
-- Query projection
-- Key projection
-- Value projection
-- Output projection
+* Query projection
+* Key projection
+* Value projection
+* Output projection
 
 Instead of modifying the original pre-trained weights, LoRA introduces trainable low-rank matrices alongside these projections. During training, the original weights remain frozen, and only the LoRA parameters are optimized.
 
@@ -415,8 +415,8 @@ The VAE, on the other hand, is generally left unchanged during conventional Stab
 
 One final detail: although our discussion focuses on Stable Diffusion 1.5, the same general approach applies to other architectures, including SDXL. However, their architectures and target modules differ, which we will leave outside the scope of this article.
 
-
 ## Understanding LoRA's Effect on Diffusion
+
 In the previous section, we saw how LoRA adapters can be integrated into the attention layers of Stable Diffusion's UNet. But what does this actually mean for image generation? How does modifying a few weight matrices influence the images produced by the model? To answer these questions, let's examine how LoRA affects the denoising process and how we can control its influence during generation.
 
 We can represent the noise prediction as:
@@ -426,15 +426,17 @@ $$
 $$
 
 where:
-- $z_t$ is the noisy latent at timestep $t$.
-- $c$ represents the text conditioning embeddings.
-- $\theta$ represents the pre-trained UNet parameters.
+
+* $z_t$ is the noisy latent at timestep $t$.
+* $c$ represents the text conditioning embeddings.
+* $\theta$ represents the pre-trained UNet parameters.
 
 During generation, the predicted noise is used by the scheduler to update the latent representation and gradually remove noise.
 
 When we introduce LoRA, we modify some of the UNet's weight matrices through learned low-rank updates. We can think of the adapted model as having parameters $\theta' = \theta + \Delta\theta$, where $\Delta\theta$ represents the LoRA updates to the selected weight matrices, while all other parameters remain unchanged. Although the overall denoising process remains unchanged, the UNet now produces different noise predictions. Since these predictions influence every subsequent denoising step, even relatively small changes to the network's weights can have a significant effect on the final generated image.
 
 ### How Does LoRA Influence Image Generation?
+
 The effect of a LoRA depends on what it learned during training.
 
 Recall that Stable Diffusion uses cross-attention to incorporate information from the text prompt into the UNet. By adapting the attention projections, a LoRA can modify how the network processes and uses this conditioning information.
@@ -442,13 +444,15 @@ Recall that Stable Diffusion uses cross-attention to incorporate information fro
 For example, consider a LoRA trained to reproduce a particular artistic style. Its learned updates can influence how the UNet processes the prompt and generates visual features, encouraging the resulting images to reflect that style.
 
 Similarly, different LoRAs can learn different types of adaptations:
-- **Style LoRAs**: Encourage the model to generate images with a particular artistic style, visual appearance, or aesthetic.
-- **Character LoRAs**: Help the model reproduce a particular character's appearance across different prompts and scenes.
-- **Concept LoRAs**: Teach the model a new visual concept or subject that was not sufficiently represented in the original model.
+
+* **Style LoRAs**: Encourage the model to generate images with a particular artistic style, visual appearance, or aesthetic.
+* **Character LoRAs**: Help the model reproduce a particular character's appearance across different prompts and scenes.
+* **Concept LoRAs**: Teach the model a new visual concept or subject that was not sufficiently represented in the original model.
 
 It is important to understand that a LoRA does not simply add an object or style to an image. Instead, it modifies the behavior of the underlying network, influencing how it interprets conditioning information and produces visual features during denoising. This also explains why a LoRA's effect depends on the input prompt: the learned updates interact with the pre-trained model and the conditioning information rather than operating independently of them.
 
 ### LoRA Strength
+
 One of the useful properties of LoRA is that we can control how strongly its learned updates influence the original model. During inference, we can introduce a multiplier $\lambda$ to control the contribution of the LoRA:
 
 $$
@@ -457,10 +461,10 @@ $$
 
 The multiplier $\lambda$ is commonly referred to as the LoRA weight or LoRA strength.
 
-- When $\lambda=0$, the LoRA has no effect, and we use the original pretrained weights.
-- When $\lambda=1$, we apply the full learned LoRA update.
-- When $0<\lambda<1$, we reduce the contribution of the learned update.
-- When $\lambda>1$, we amplify its contribution.
+* When $\lambda=0$, the LoRA has no effect, and we use the original pre-trained weights.
+* When $\lambda=1$, we apply the full learned LoRA update.
+* When $0<\lambda<1$, we reduce the contribution of the learned update.
+* When $\lambda>1$, we amplify its contribution.
 
 Notice that a higher strength does not necessarily produce a better result. Excessive strength can lead to exaggerated features, reduced image quality, or less flexibility in following the prompt.
 
@@ -472,9 +476,9 @@ Another useful capability is the ability to use multiple LoRAs with the same bas
 
 For example, we might want to combine:
 
-- A character LoRA to control the appearance of a subject.
-- A style LoRA to influence the artistic style.
-- A concept LoRA to introduce a particular visual concept.
+* A character LoRA to control the appearance of a subject.
+* A style LoRA to influence the artistic style.
+* A concept LoRA to introduce a particular visual concept.
 
 If we have $n$ LoRA adapters, each with its own learned update $\Delta W_i$ and strength $\lambda_i$, we can express their combined contribution to a particular weight matrix as:
 
@@ -501,7 +505,6 @@ In the following sections, we will walk through how to implement and use LoRA in
 We'll start by implementing the LoRA module for linear modules, as we covered in the theoretical section above. This will involve creating the low-rank decomposition of the weight updates and integrating it into the forward pass of the linear layer.
 
 ```python
-
 import torch
 import torch.nn as nn
 
@@ -510,8 +513,8 @@ class LoRALinear(nn.Module):
     def __init__(
         self,
         base_layer: nn.Linear,
-        rank: int = 4,
-        alpha: float = 4.0,
+        rank: int = 32,
+        alpha: float = 32.0,
         scale: float = 1.0,
         dropout: float = 0.0,
     ):
@@ -573,7 +576,7 @@ class LoRALinear(nn.Module):
         return original_output + self.scale * self.scaling * lora_output.to(original_output.dtype)
 ```
 
-The `LoRALinear` class above gets a base linear layer from a pre-trained model, rank and alpha values for the low-rank adaptation, a scaling factor for the LoRA strength (which will usaully be 1 for training, but can be change for inference), and an optional dropout rate for regularization.
+The `LoRALinear` class above gets a base linear layer from a pre-trained model, rank and alpha values for the low-rank adaptation, a scaling factor for the LoRA strength (which will usually be 1 for training, but can be changed for inference), and an optional dropout rate for regularization.
 
 We start by freezing the parameters of the pre-trained linear layer to ensure they are not updated during training. Then, we define the low-rank matrices `A` and `B` as trainable parameters. The matrix `A` is initialized using Kaiming uniform initialization, while `B` is initialized to zeros. During the forward pass, we compute the original output from the pre-trained layer and add the low-rank adaptation output, scaled appropriately.
 
@@ -655,8 +658,8 @@ def _inject_recursive(
 
 def inject_lora(
     model: nn.Module,
-    rank: int = 4,
-    alpha: float = 4.0,
+    rank: int = 32,
+    alpha: float = 32.0,
     dropout: float = 0.0,
     target_modules: tuple = DEFAULT_TARGET_MODULES,
 ) -> list[str]:
@@ -852,13 +855,13 @@ def load_lora_checkpoint(
     return model
 ```
 
-The `save_lora_checkpoint` function allows you to save the LoRA adapters weights and their parameters from a model into a checkpoint file. Pay attention that in our implementation, all the parameters are the same for each LoRA layer, and the checkpoint structure expects this format.
+The `save_lora_checkpoint` function allows you to save the LoRA adapter weights and their configuration from a model into a checkpoint file. Note that this checkpoint format assumes all injected LoRA layers share the same rank, alpha, and dropout configuration.
 
 The `load_lora_checkpoint` function takes a model and a checkpoint file, and injects the saved LoRA adapters into the model. It ensures that the model does not already contain LoRA layers, validates the checkpoint structure, and checks for consistency between the saved parameters and the model's LoRA layers.
 
 ### Dataset and Training
 
-Before with training a model using LoRA, we need to prepare our dataset. For this tutorial, we'll LoRA to learn a new fictional character that we will call it `sksrobot`. We use `sksrobot` as a unique keyword for the tokenizer to recognize and associate with this character in the training data.
+Before training a model using LoRA, we need to prepare our dataset. For this tutorial, we'll use LoRA to learn a new fictional character that we will call `sksrobot`. We use `sksrobot` as a unique keyword for the tokenizer to recognize and associate with this character in the training data.
 
 <figure>
   <img src="images/001.jpeg" alt="An example image of the fictional character `sksrobot`">
@@ -882,7 +885,7 @@ data/
             ...
 ```
 
-The next step is to create a PyTorch dataset for preparing the images and captions for training the model. 
+The next step is to create a PyTorch dataset for preparing the images and captions for training the model.
 
 ```python
 from pathlib import Path
@@ -995,14 +998,13 @@ class SksRobotDataset(Dataset):
             "pixel_values": pixel_values,
             "input_ids": input_ids,
         }
-
 ```
 
-The `SksRobotDataset` gets the path to the `sksrobot` data directory, which should contain `images` and `captions` subdirectories, the tokenizer of the pre-trained model, and the desired image resolution. It holds the paired image and caption samples in a list, and also define the transformation pipeline for preprocessing the images, which includes resizing, center cropping, converting to float32, and normalizing the pixel values to be in the range [-1, 1].
+The `SksRobotDataset` gets the path to the `sksrobot` data directory, which should contain `images` and `captions` subdirectories, the tokenizer of the pre-trained model, and the desired image resolution. It holds the paired image and caption samples in a list, and also defines the transformation pipeline for preprocessing the images, which includes resizing, center cropping, converting to float32, and normalizing the pixel values to be in the range \[-1, 1\].
 
 When asked for a specific index, the dataset loads the corresponding image and caption pair. It opens the image and applies the preprocessing transformations to obtain the pixel values. It then reads the caption from the text file, ensures it is not empty, and tokenizes it using the provided tokenizer. Finally, it returns a dictionary containing the preprocessed image (`pixel_values`) and the tokenized caption (`input_ids`).
 
-Now we are ready to train. For our training we are going to use Stable Diffusion 1.5 from Hugging Face: `stable-diffusion-v1-5/stable-diffusion-v1-5`. 
+Now we are ready to train. For our training we are going to use Stable Diffusion 1.5 from Hugging Face: `stable-diffusion-v1-5/stable-diffusion-v1-5`.
 
 We start by implementing a function to get the model and its components from Hugging Face.
 
@@ -1056,7 +1058,7 @@ def load_models(model_id: str = MODEL_ID):
 
 This function retrieves the tokenizer, text encoder, VAE, UNet, and noise scheduler, and moves the models to the appropriate device with the correct data type. It then returns a `TrainingComponents` object (which is a Data Transfer Object (DTO), implemented using dataclass) containing all these components, ready for training.
 
-Next, we need to prepare the UNet, and inject the LoRA layers into it. 
+Next, we need to prepare the UNet, and inject the LoRA layers into it.
 
 ```python
 def prepare_unet(
@@ -1208,9 +1210,9 @@ def train_step(
     return loss.detach()
 ```
 
-This function a classical training step for a diffusion model. It takes a batch of images and text, encodes them into latent space and hidden states, adds noise to the latents, predicts the noise using the UNet model, computes the loss, and performs an optimization step. You can read more about the process and components in a previous posts like [Introduction to Stable Diffusion with Hugging Face](../introduction-to-stable-diffusion-with-hugging-face/index.qmd) and [Intro to Diffusion Model](../intro-to-diffusion-model-part-1/index.qmd).
+This function implements a classical training step for a diffusion model. It takes a batch of images and text, encodes them into latent space and hidden states, adds noise to the latents, predicts the noise using the UNet model, computes the loss, and performs an optimization step. You can read more about the process and components in previous posts like [Introduction to Stable Diffusion with Hugging Face](../introduction-to-stable-diffusion-with-hugging-face/index.qmd) and [Intro to Diffusion Model](../intro-to-diffusion-model-part-1/index.qmd).
 
-Finally, we should also preparet the optimizer with the parameters of the injected LoRA layers, rather than the entire model. This ensures that during training, only the intended parameters are updated, keeping the rest of the model untouched.
+Finally, we should also prepare the optimizer with the parameters of the injected LoRA layers, rather than the entire model. This ensures that during training, only the intended parameters are updated, keeping the rest of the model untouched.
 
 ```python
 def prepare_optimizer(
@@ -1230,10 +1232,11 @@ def prepare_optimizer(
     )
 ```
 
-These are all the components we need for the training itself, which basically involve a loop that call to the training step function for each batch of data for multiple epochs, and saving the model checkpoints periodically.
+These are all the components we need for the training itself, which basically involves a loop that calls the training step function for each batch of data for multiple epochs, and saves the model checkpoints periodically.
 
 ### Inference and Generation
-The last component is the inference and generation process, where we use the trained model to generate new images based on text prompts. 
+
+The last component is the inference and generation process, where we use the trained model to generate new images based on text prompts.
 
 ```python
 import torch
@@ -1344,11 +1347,14 @@ def generate(
     return image
 ```
 
-The function starts by loading the components of the pretrained model, including the tokenizer, text encoder, VAE, and UNet. It then loads the trained LoRA checkpoint into the UNet and sets all components to evaluation mode. Next, it encodes the text prompts into embeddings and initializes the scheduler and latent noise. The denoising loop iteratively updates the latent representation using the UNet and the scheduler, applying classifier-free guidance. Finally, the latent is decoded into an image using the VAE, and the resulting image is returned as a NumPy array after post-processing. Again, you can refer to my previous posts for more detials about the steps and the components.
+The function starts by loading the components of the pretrained model, including the tokenizer, text encoder, VAE, and UNet. It then loads the trained LoRA checkpoint into the UNet and sets all components to evaluation mode. Next, it encodes the text prompts into embeddings and initializes the scheduler and latent noise. The denoising loop iteratively updates the latent representation using the UNet and the scheduler, applying classifier-free guidance. Finally, the latent is decoded into an image using the VAE, and the resulting image is returned as a NumPy array after post-processing. Again, you can refer to my previous posts for more details about the steps and the components.
 
 And that's it! We have everything we need to generate images using a pretrained model with LoRA fine-tuning.
 
 ```python
+import numpy as np
+from PIL import Image
+
 scale = 1
 seed = None
 
