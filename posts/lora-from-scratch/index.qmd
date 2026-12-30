@@ -500,6 +500,8 @@ In the following sections, we will walk through how to implement and use LoRA in
 2. The training loop to fine-tune the LoRA layers on a specific dataset, including the data preparation.
 3. The inference procedure to apply the trained LoRA layers with adjustable strength.
 
+The full implementation can be found [here](https://github.com/dorzv/ComputerVision/tree/master/lora_for_sd).
+
 ### Implementing the LoRA Component
 
 We'll start by implementing the LoRA module for linear modules, as we covered in the theoretical section above. This will involve creating the low-rank decomposition of the weight updates and integrating it into the forward pass of the linear layer.
