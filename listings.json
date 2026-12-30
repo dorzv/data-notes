@@ -2,6 +2,7 @@
   {
     "listing": "/index.html",
     "items": [
+      "/posts/lora-from-scratch/index.html",
       "/posts/introduction-to-stable-diffusion-with-hugging-face/index.html",
       "/posts/clip-contrastive-language-image-pre-training/index.html",
       "/posts/migrating-from-pandas-to-polars-a-comprehensive-guide/index.html",
